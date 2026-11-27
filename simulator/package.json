@@ -1,0 +1,16 @@
+{
+  "name": "labcare-simulator",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "tsx src/simulator.ts"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

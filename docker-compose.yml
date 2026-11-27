@@ -1,0 +1,59 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: labcare-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: labcare
+      POSTGRES_USER: labcare
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-labcare_dev_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - labcare_pgdata:/var/lib/postgresql/data
+      - ./backend/sql/init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U labcare -d labcare"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build: ./backend
+    container_name: labcare-api
+    restart: unless-stopped
+    environment:
+      PORT: 4000
+      DATABASE_URL: postgres://labcare:${POSTGRES_PASSWORD:-labcare_dev_password}@db:5432/labcare
+      JWT_SECRET: ${JWT_SECRET:-replace-this-development-secret-before-sharing}
+      CORS_ORIGIN: http://localhost:5173
+    ports:
+      - "4000:4000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build: ./frontend
+    container_name: labcare-web
+    restart: unless-stopped
+    environment:
+      VITE_API_URL: http://localhost:4000/api
+    ports:
+      - "5173:5173"
+    depends_on:
+      - api
+
+  simulator:
+    build: ./simulator
+    container_name: labcare-simulator
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:4000/api
+      SIMULATOR_INTERVAL_MS: 15000
+    depends_on:
+      api:
+        condition: service_started
+
+volumes:
+  labcare_pgdata:
