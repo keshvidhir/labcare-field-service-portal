@@ -516,32 +516,106 @@ app.post("/api/dispatch/bookings",
 );
 
 app.patch("/api/tickets/:id/status", auth, allow("ENGINEER","DISPATCHER","SERVICE_MANAGER"), asyncHandler(async (req: AuthRequest, res) => {
-  const parsed = z.object({ status: z.enum(["New","Assigned","Travelling","On site","Waiting for parts","Resolved","Closed"]) }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "Invalid status" });
+  const parsed = z.object({
+    status: z.enum(["New","Assigned","Travelling","On site","Waiting for parts","Resolved","Closed"]),
+    expectedVersion: z.number().int().positive()
+  }).safeParse(req.body);
+
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: "Invalid status or expectedVersion. A positive integer expectedVersion is required."
+    });
+  }
+
   const client = await pool.connect();
+
   try {
     await client.query("BEGIN");
-    const existing = await client.query("SELECT t.*,s.region FROM tickets t JOIN sites s ON s.id=t.site_id WHERE t.id=$1 FOR UPDATE", [req.params.id]);
-    if (!existing.rowCount) { await client.query("ROLLBACK"); return res.status(404).json({ error: "Ticket not found" }); }
+
+    const existing = await client.query(
+      "SELECT t.*,s.region FROM tickets t JOIN sites s ON s.id=t.site_id WHERE t.id=$1 FOR UPDATE",
+      [req.params.id]
+    );
+
+    if (!existing.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Ticket not found" });
+    }
+
     const ticket = existing.rows[0];
-    if (["ENGINEER","DISPATCHER"].includes(req.user!.role) && ticket.region !== req.user!.region) { await client.query("ROLLBACK"); return res.status(403).json({ error: "Ticket is outside your region" }); }
-    if (!transitions[ticket.status]?.includes(parsed.data.status)) { await client.query("ROLLBACK"); return res.status(409).json({ error: `Transition from ${ticket.status} to ${parsed.data.status} is not allowed` }); }
-    const updated = await client.query("UPDATE tickets SET status=$1,version=version+1,updated_at=NOW() WHERE id=$2 RETURNING *", [parsed.data.status, req.params.id]);
-    await client.query("INSERT INTO service_history(analyzer_id,ticket_id,summary) VALUES($1,$2,$3)", [ticket.analyzer_id, ticket.id, `Ticket ${ticket.ticket_number} status changed to ${parsed.data.status}`]);
+
+    if (
+      ["ENGINEER","DISPATCHER"].includes(req.user!.role) &&
+      ticket.region !== req.user!.region
+    ) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "Ticket is outside your region" });
+    }
+
+    // Reject updates based on an outdated ticket version.
+    if (ticket.version !== parsed.data.expectedVersion) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        error: "Ticket has been modified by another user. Refresh and try again.",
+        currentVersion: ticket.version,
+        currentStatus: ticket.status
+      });
+    }
+
+    if (!transitions[ticket.status]?.includes(parsed.data.status)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        error: `Transition from ${ticket.status} to ${parsed.data.status} is not allowed`,
+        currentVersion: ticket.version,
+        currentStatus: ticket.status
+      });
+    }
+
+    const updated = await client.query(
+      "UPDATE tickets SET status=$1,version=version+1,updated_at=NOW() WHERE id=$2 AND version=$3 RETURNING *",
+      [parsed.data.status, req.params.id, parsed.data.expectedVersion]
+    );
+
+    if (!updated.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        error: "Ticket was modified by another user. Refresh and try again."
+      });
+    }
+
+    await client.query(
+      "INSERT INTO service_history(analyzer_id,ticket_id,summary) VALUES($1,$2,$3)",
+      [
+        ticket.analyzer_id,
+        ticket.id,
+        `Ticket ${ticket.ticket_number} status changed to ${parsed.data.status}`
+      ]
+    );
+
     await client.query("COMMIT");
+
     await writeAuditLog(
       req.user!.id,
       "TICKET_STATUS_UPDATED",
       "ticket",
       req.params.id,
       {
-        newStatus: parsed.data.status
+        previousStatus: ticket.status,
+        newStatus: parsed.data.status,
+        previousVersion: ticket.version,
+        newVersion: updated.rows[0].version
       }
     );
+
     io.emit("ticket:updated", updated.rows[0]);
     res.json(updated.rows[0]);
-  } catch (e) { await client.query("ROLLBACK"); throw e; }
-  finally { client.release(); }
+
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
 }));
 
 app.post("/api/tickets/:id/comments", auth, asyncHandler(async (req: AuthRequest, res) => {

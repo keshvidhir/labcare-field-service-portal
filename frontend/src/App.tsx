@@ -34,6 +34,7 @@ type Ticket = {
   description: string;
   priority: string;
   status: string;
+  version: number;
   source: string;
   serial_number: string;
   site: string;
@@ -282,14 +283,19 @@ export default function App() {
 
   async function changeStatus(ticket: Ticket, newStatus: string) {
     try {
+      setError("");
+
       await api.patch(`/tickets/${ticket.id}/status`, {
-        status: newStatus
+        status: newStatus,
+        expectedVersion: ticket.version
       });
 
       setNotice(`Ticket ${ticket.ticket_number} updated.`);
       await load();
     } catch (e: any) {
-      setError(e.response?.data?.error || "Status update failed.");
+      setError(
+        e.response?.data?.error || "Status update failed."
+      );
     }
   }
 
