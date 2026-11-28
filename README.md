@@ -247,6 +247,17 @@ The following checks have been performed during development:
 | Duplicate offline-event retry | Manually tested |
 | Complete frontend offline-to-online synchronization | Tested |
 
+## Features Not Included
+
+The following features were kept outside the current implementation to prioritize the core field-service workflows:
+
+- **Advanced SLA Automation:** Automated escalation rules, deadline countdowns, and notification workflows were not included. The focus was on ticket lifecycle management and service operations.
+- **Complete Spare Parts Management:** Inventory tracking, stock reservations, and parts consumption workflows were not implemented, as they would require a separate inventory management workflow.
+- **Full Customer Self-Service:** Advanced customer features such as service booking, document access, and detailed service request tracking were kept out of scope to prioritize the engineer and dispatcher workflows.
+- **Advanced Offline Functionality:** Features such as offline file uploads, digital signatures, and complete conflict-resolution workflows were not included.
+
+These decisions kept the implementation focused on the core requirements while leaving room for future extension.
+
 ## Assumptions and Design Decisions
 
 - All organizations, sites, users, analyzers and service records are fictional.
