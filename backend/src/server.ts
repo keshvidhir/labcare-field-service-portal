@@ -74,8 +74,34 @@ app.post("/api/auth/login", asyncHandler(async (req, res) => {
 app.get("/api/me", auth, (req: AuthRequest, res) => res.json({ user: req.user }));
 
 function scopeForUser(user: AuthUser, alias = "a", parameterIndex = 1) {
-  if (customerRoles.includes(user.role)) return { clause: `${alias}.site_id = $${parameterIndex}`, params: [user.site_id] };
-  if (["ENGINEER", "DISPATCHER"].includes(user.role) && user.region) return { clause: `EXISTS (SELECT 1 FROM sites s WHERE s.id=${alias}.site_id AND s.region=$${parameterIndex})`, params: [user.region] };
+  if (customerRoles.includes(user.role)) {
+    if (!user.site_id) {
+      return { clause: "FALSE", params: [] as unknown[] };
+    }
+
+    return {
+      clause: `${alias}.site_id = $${parameterIndex}`,
+      params: [user.site_id]
+    };
+  }
+
+  if (["ENGINEER", "DISPATCHER"].includes(user.role)) {
+    if (!user.region?.trim()) {
+      return { clause: "FALSE", params: [] as unknown[] };
+    }
+
+    return {
+      clause: `EXISTS (
+        SELECT 1
+        FROM sites s
+        WHERE s.id = ${alias}.site_id
+          AND s.region = $${parameterIndex}
+      )`,
+      params: [user.region]
+    };
+  }
+
+  // Service managers and auditors have organization-wide read access.
   return { clause: "TRUE", params: [] as unknown[] };
 }
 
@@ -161,17 +187,40 @@ async function writeAuditLog(
 }
 
 app.get("/api/dashboard", auth, asyncHandler(async (req: AuthRequest, res) => {
-  const scope = scopeForUser(req.user!);
+  const user = req.user!;
+  const analyzerScope = scopeForUser(user);
+  const ticketScope = scopeForUser(user, "t");
+
   const counts = await pool.query(
-    `SELECT COUNT(*)::int AS analyzers,
-      COUNT(*) FILTER (WHERE status='Offline')::int AS offline
-     FROM analyzers a WHERE ${scope.clause}`, scope.params
+    `SELECT
+       COUNT(*)::int AS analyzers,
+       COUNT(*) FILTER (WHERE status='Offline')::int AS offline
+     FROM analyzers a
+     WHERE ${analyzerScope.clause}`,
+    analyzerScope.params
   );
-  let ticketSql = "SELECT COUNT(*)::int AS tickets FROM tickets t WHERE TRUE";
-  let ticketParams: unknown[] = [];
-  if (customerRoles.includes(req.user!.role)) { ticketSql += " AND t.site_id=$1"; ticketParams = [req.user!.site_id]; }
-  else if (["ENGINEER","DISPATCHER"].includes(req.user!.role) && req.user!.region) { ticketSql += " AND EXISTS (SELECT 1 FROM sites s WHERE s.id=t.site_id AND s.region=$1)"; ticketParams=[req.user!.region]; }
-  const tickets = await pool.query(ticketSql, ticketParams);
+
+  let ticketWhere = ticketScope.clause;
+  const ticketParams = [...ticketScope.params];
+
+  if (user.role === "ENGINEER") {
+    ticketParams.push(user.id);
+    ticketWhere += `
+      AND EXISTS (
+        SELECT 1
+        FROM engineers e
+        WHERE e.id = t.assigned_engineer_id
+          AND e.user_id = $${ticketParams.length}
+      )`;
+  }
+
+  const tickets = await pool.query(
+    `SELECT COUNT(*)::int AS tickets
+     FROM tickets t
+     WHERE ${ticketWhere}`,
+    ticketParams
+  );
+
   res.json({ ...counts.rows[0], ...tickets.rows[0] });
 }));
 
@@ -251,15 +300,35 @@ app.get("/api/analyzers/:id", auth, asyncHandler(async (req: AuthRequest, res) =
 }));
 
 app.get("/api/tickets", auth, asyncHandler(async (req: AuthRequest, res) => {
-  let where = "TRUE"; const values: unknown[] = [];
-  if (customerRoles.includes(req.user!.role)) { values.push(req.user!.site_id); where = `t.site_id=$${values.length}`; }
-  else if (["ENGINEER","DISPATCHER"].includes(req.user!.role) && req.user!.region) { values.push(req.user!.region); where = `EXISTS (SELECT 1 FROM sites s WHERE s.id=t.site_id AND s.region=$${values.length})`; }
+  const user = req.user!;
+  const scope = scopeForUser(user, "t");
+  const values = [...scope.params];
+  let where = scope.clause;
+
+  if (user.role === "ENGINEER") {
+    values.push(user.id);
+    where += `
+      AND EXISTS (
+        SELECT 1
+        FROM engineers assigned
+        WHERE assigned.id = t.assigned_engineer_id
+          AND assigned.user_id = $${values.length}
+      )`;
+  }
+
   const result = await pool.query(
     `SELECT t.*,a.serial_number,s.name AS site,u.name AS assigned_engineer
-     FROM tickets t JOIN analyzers a ON a.id=t.analyzer_id JOIN sites s ON s.id=t.site_id
-     LEFT JOIN engineers e ON e.id=t.assigned_engineer_id LEFT JOIN users u ON u.id=e.user_id
-     WHERE ${where} ORDER BY t.created_at DESC LIMIT 300`, values
+     FROM tickets t
+     JOIN analyzers a ON a.id=t.analyzer_id
+     JOIN sites s ON s.id=t.site_id
+     LEFT JOIN engineers e ON e.id=t.assigned_engineer_id
+     LEFT JOIN users u ON u.id=e.user_id
+     WHERE ${where}
+     ORDER BY t.created_at DESC
+     LIMIT 300`,
+    values
   );
+
   res.json(result.rows);
 }));
 
@@ -348,11 +417,13 @@ const transitions: Record<string, string[]> = {
 app.get("/api/dispatch/engineers",
   auth,
   allow("DISPATCHER", "SERVICE_MANAGER"),
-  asyncHandler(async (_req: AuthRequest, res: Response) => {
+  asyncHandler(async (req: AuthRequest, res: Response) => {
     const result = await pool.query(
       `SELECT id, name, region, certified_models
        FROM engineers
-       ORDER BY region, name`
+       WHERE ($1 = 'SERVICE_MANAGER' OR region = $2)
+       ORDER BY region, name`,
+      [req.user!.role, req.user!.region]
     );
 
     res.json(result.rows);
@@ -384,7 +455,11 @@ app.get("/api/dispatch/bookings",
        WHERE (
          $1 = 'SERVICE_MANAGER'
          OR ($1 = 'DISPATCHER' AND s.region = $2)
-         OR ($1 = 'ENGINEER' AND e.user_id = $3)
+         OR (
+         $1 = 'ENGINEER'
+         AND e.user_id = $3
+         AND e.region = $2
+         )
        )
        ORDER BY b.scheduled_start ASC`,
       [req.user!.role, req.user!.region, req.user!.id]
@@ -446,6 +521,17 @@ app.post("/api/dispatch/bookings",
       }
 
       const ticket = ticketResult.rows[0];
+
+      // Dispatchers can only schedule tickets within their own region.
+      if (
+        req.user!.role === "DISPATCHER" &&
+        ticket.region !== req.user!.region
+      ) {
+        await client.query("ROLLBACK");
+        return res.status(403).json({
+          error: "You cannot schedule tickets outside your region"
+        });
+      }
 
       if (["Resolved", "Closed"].includes(ticket.status)) {
         await client.query("ROLLBACK");
@@ -581,11 +667,30 @@ app.patch("/api/tickets/:id/status", auth, allow("ENGINEER","DISPATCHER","SERVIC
     const ticket = existing.rows[0];
 
     if (
-      ["ENGINEER","DISPATCHER"].includes(req.user!.role) &&
+      ["ENGINEER", "DISPATCHER"].includes(req.user!.role) &&
       ticket.region !== req.user!.region
     ) {
       await client.query("ROLLBACK");
       return res.status(403).json({ error: "Ticket is outside your region" });
+    }
+
+    // Engineers can only update tickets assigned to an engineer account linked to their own user and region.
+    if (req.user!.role === "ENGINEER") {
+      const assignment = await client.query(
+        `SELECT 1
+        FROM engineers
+        WHERE id = $1
+          AND user_id = $2
+          AND region = $3`,
+        [ticket.assigned_engineer_id, req.user!.id, req.user!.region]
+      );
+
+      if (!assignment.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(403).json({
+          error: "This ticket is not assigned to you"
+        });
+      }
     }
 
     // Reject updates based on an outdated ticket version.
@@ -683,10 +788,10 @@ app.post("/api/tickets/:id/comments", auth, asyncHandler(async (req: AuthRequest
   }
 
   const check = await pool.query(
-    `SELECT t.site_id, s.region
-     FROM tickets t
-     JOIN sites s ON s.id = t.site_id
-     WHERE t.id = $1`,
+    `SELECT t.site_id, t.assigned_engineer_id, s.region
+    FROM tickets t
+    JOIN sites s ON s.id = t.site_id
+    WHERE t.id = $1`,
     [req.params.id]
   );
 
@@ -708,6 +813,23 @@ app.post("/api/tickets/:id/comments", auth, asyncHandler(async (req: AuthRequest
     ticket.region !== user.region
   ) {
     return res.status(403).json({ error: "Ticket is outside your region" });
+  }
+
+  if (user.role === "ENGINEER") {
+    const assignment = await pool.query(
+      `SELECT 1
+      FROM engineers
+      WHERE id = $1
+        AND user_id = $2
+        AND region = $3`,
+      [ticket.assigned_engineer_id, user.id, user.region]
+    );
+
+    if (!assignment.rowCount) {
+      return res.status(403).json({
+        error: "This ticket is not assigned to you"
+      });
+    }
   }
 
   const result = await pool.query(

@@ -1,4 +1,4 @@
-# LabCare – Field Service and Installed-Base Portal
+# LabCare â€“ Field Service and Installed-Base Portal
 
 A full-stack assessment project for the fictional Meridian Lab Systems scenario.
 
@@ -99,7 +99,7 @@ These credentials are for fictional local development and assessment use only.
 - Per-device sequence tracking.
 - Duplicate message detection.
 - Sequence-gap detection.
-- Out-of-order message rejection and dead-letter recording.
+- Acceptance and storage of late/out-of-order messages, without allowing older messages to overwrite the latest analyzer state.
 - Automatic high-severity telemetry ticket creation.
 - Prevention of duplicate open telemetry tickets for the same analyzer.
 - Simulator generating heartbeat, status and error messages.
@@ -210,7 +210,7 @@ The following checks have been performed during development:
 | Audit record modification protection | Passed |
 | Telemetry duplicate detection | Tested |
 | Telemetry sequence-gap handling | Tested |
-| Telemetry out-of-order rejection | Tested |
+| Telemetry late/out-of-order acceptance and latest-state protection | Tested |
 | High-severity telemetry ticket deduplication | Tested |
 | Dispatch booking creation and retrieval | Tested |
 | Dispatch overlapping-booking rejection | Tested |
@@ -225,11 +225,11 @@ The following assessment requirements remain incomplete or require additional ve
 
 - Full SLA calculations, business calendars, time zones, countdowns and escalation.
 - Complete offline PWA workflow, IndexedDB event queue and conflict-resolution interface.
-- Automated recovery and replay of missing or out-of-order telemetry messages.
+- Automated recovery and replay of missing telemetry messages; late/out-of-order messages are stored, and sequence gaps are reported, but automatic replay is not implemented.
 - Full telemetry scenario matrix and automated ground-truth validation.
 - Complete preventive maintenance planning and completion workflow.
 - Durable notification outbox, retries and reconnect-safe notification handling.
-- Ticket optimistic concurrency and comprehensive version-conflict handling.
+- Comprehensive automated concurrency tests for simultaneous ticket edits; optimistic version checks and stale-update HTTP 409 responses are implemented and manually verified.
 - Audit logging for all relevant application operations and atomic audit writes.
 - PostgreSQL Row-Level Security policies.
 - Spare-parts inventory, transfers and offline consumption.
