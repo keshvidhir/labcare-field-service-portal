@@ -154,12 +154,47 @@ VALUES
 ('Auditor','auditor@labcare.test',crypt('LabCare@123', gen_salt('bf')),'AUDITOR',NULL,NULL)
 ON CONFLICT (email) DO NOTHING;
 
+-- Create one login account for each field engineer.
+INSERT INTO users(name,email,password_hash,role,site_id,region)
+SELECT
+    'Field Engineer ' || n,
+    'engineer' || n || '@labcare.test',
+    crypt('LabCare@123', gen_salt('bf')),
+    'ENGINEER',
+    NULL,
+    CASE
+        WHEN n % 4 = 0 THEN 'West'
+        WHEN n % 4 = 1 THEN 'North'
+        WHEN n % 4 = 2 THEN 'South'
+        ELSE 'East'
+    END
+FROM generate_series(2,25) n
+ON CONFLICT (email) DO NOTHING;
+
+-- Link each engineer to their own login account.
 INSERT INTO engineers(user_id,name,region,home_location,working_hours,certified_models)
-SELECT u.id, 'Engineer ' || n, CASE WHEN n % 4 = 0 THEN 'West' WHEN n % 4 = 1 THEN 'North' WHEN n % 4 = 2 THEN 'South' ELSE 'East' END,
-       'Fictional Base ' || n, '08:00-18:00',
-       ARRAY['Meridian Nova 100','Meridian Nova 200','Meridian Atlas X','Meridian Helix Pro']
+SELECT
+    u.id,
+    'Engineer ' || n,
+    CASE
+        WHEN n % 4 = 0 THEN 'West'
+        WHEN n % 4 = 1 THEN 'North'
+        WHEN n % 4 = 2 THEN 'South'
+        ELSE 'East'
+    END,
+    'Fictional Base ' || n,
+    '08:00-18:00',
+    ARRAY[
+        'Meridian Nova 100',
+        'Meridian Nova 200',
+        'Meridian Atlas X',
+        'Meridian Helix Pro'
+    ]
 FROM generate_series(1,25) n
-LEFT JOIN users u ON u.email = 'engineer@labcare.test'
+JOIN users u ON u.email = CASE
+    WHEN n = 1 THEN 'engineer@labcare.test'
+    ELSE 'engineer' || n || '@labcare.test'
+END
 WHERE NOT EXISTS (SELECT 1 FROM engineers);
 
 INSERT INTO analyzers(serial_number,model_id,site_id,firmware,install_date,contract_type,status,last_heartbeat,next_maintenance)

@@ -759,6 +759,292 @@ app.patch("/api/tickets/:id/status", auth, allow("ENGINEER","DISPATCHER","SERVIC
   }
 }));
 
+const offlineSyncEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    eventId: z.string().uuid(),
+    ticketId: z.string().uuid(),
+    type: z.literal("STATUS_UPDATE"),
+    baseVersion: z.number().int().positive(),
+    clientSequence: z.number().int().positive(),
+    payload: z.object({
+      status: z.enum([
+        "New",
+        "Assigned",
+        "Travelling",
+        "On site",
+        "Waiting for parts",
+        "Resolved",
+        "Closed"
+      ])
+    })
+  }),
+  z.object({
+    eventId: z.string().uuid(),
+    ticketId: z.string().uuid(),
+    type: z.literal("COMMENT"),
+    baseVersion: z.number().int().positive(),
+    clientSequence: z.number().int().positive(),
+    payload: z.object({
+      comment: z.string().trim().min(1).max(2000)
+    })
+  })
+]);
+
+app.post(
+  "/api/engineer/sync",
+  auth,
+  allow("ENGINEER"),
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const parsed = z.object({
+      events: z.array(offlineSyncEventSchema).min(1).max(50)
+    }).safeParse(req.body);
+
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Invalid offline sync events",
+        details: parsed.error.flatten()
+      });
+    }
+
+    const user = req.user!;
+    const orderedEvents = [...parsed.data.events].sort(
+      (a, b) => a.clientSequence - b.clientSequence
+    );
+
+    const results: Record<string, unknown>[] = [];
+
+    for (const event of orderedEvents) {
+      const client = await pool.connect();
+
+      let eventResult: "ACCEPTED" | "CONFLICT" | "REJECTED";
+      let responseData: Record<string, unknown>;
+      let auditAction: string | null = null;
+      let auditDetails: Record<string, unknown> = {};
+      let updatedTicket: Record<string, any> | null = null;
+
+      try {
+        await client.query("BEGIN");
+
+        // Claim the event. The unique constraint makes retries idempotent.
+        const inserted = await client.query(
+          `INSERT INTO offline_sync_events
+           (user_id, event_id, ticket_id, event_type,
+            base_version, client_sequence, payload)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)
+           ON CONFLICT (user_id, event_id) DO NOTHING
+           RETURNING id`,
+          [
+            user.id,
+            event.eventId,
+            event.ticketId,
+            event.type,
+            event.baseVersion,
+            event.clientSequence,
+            JSON.stringify(event.payload)
+          ]
+        );
+
+        if (!inserted.rowCount) {
+          const previous = await client.query(
+            `SELECT result, response
+             FROM offline_sync_events
+             WHERE user_id = $1 AND event_id = $2`,
+            [user.id, event.eventId]
+          );
+
+          await client.query("COMMIT");
+
+          results.push({
+            ...previous.rows[0].response,
+            duplicate: true
+          });
+
+          continue;
+        }
+
+        const ticketResult = await client.query(
+          `SELECT t.*, s.region
+           FROM tickets t
+           JOIN sites s ON s.id = t.site_id
+           WHERE t.id = $1
+           FOR UPDATE OF t`,
+          [event.ticketId]
+        );
+
+        if (!ticketResult.rowCount) {
+          eventResult = "REJECTED";
+          responseData = { error: "Ticket not found" };
+        } else {
+          const ticket = ticketResult.rows[0];
+
+          const assignment = await client.query(
+            `SELECT 1
+             FROM engineers
+             WHERE id = $1
+               AND user_id = $2
+               AND region = $3`,
+            [
+              ticket.assigned_engineer_id,
+              user.id,
+              user.region
+            ]
+          );
+
+          if (
+            ticket.region !== user.region ||
+            !assignment.rowCount
+          ) {
+            eventResult = "REJECTED";
+            responseData = {
+              error: "This ticket is not assigned to you or is outside your region"
+            };
+          } else if (ticket.version !== event.baseVersion) {
+            eventResult = "CONFLICT";
+            responseData = {
+              error: "Ticket was modified after this offline action was created",
+              currentVersion: ticket.version,
+              currentStatus: ticket.status,
+              ticket
+            };
+          } else if (event.type === "STATUS_UPDATE") {
+            const newStatus = event.payload.status;
+
+            if (!transitions[ticket.status]?.includes(newStatus)) {
+              eventResult = "CONFLICT";
+              responseData = {
+                error: `Transition from ${ticket.status} to ${newStatus} is not allowed`,
+                currentVersion: ticket.version,
+                currentStatus: ticket.status,
+                ticket
+              };
+            } else {
+              const updated = await client.query(
+                `UPDATE tickets
+                 SET status = $1,
+                     version = version + 1,
+                     updated_at = NOW()
+                 WHERE id = $2 AND version = $3
+                 RETURNING *`,
+                [newStatus, ticket.id, event.baseVersion]
+              );
+
+              if (!updated.rowCount) {
+                eventResult = "CONFLICT";
+                responseData = {
+                  error: "Ticket was modified by another user",
+                  currentVersion: ticket.version,
+                  currentStatus: ticket.status
+                };
+              } else {
+                updatedTicket = updated.rows[0];
+
+                await client.query(
+                  `INSERT INTO service_history
+                   (analyzer_id, ticket_id, summary)
+                   VALUES ($1,$2,$3)`,
+                  [
+                    ticket.analyzer_id,
+                    ticket.id,
+                    `Ticket ${ticket.ticket_number} status changed to ${newStatus} through offline sync`
+                  ]
+                );
+
+                eventResult = "ACCEPTED";
+                responseData = { ticket: updatedTicket };
+
+                auditAction = "TICKET_STATUS_UPDATED_OFFLINE";
+                auditDetails = {
+                  eventId: event.eventId,
+                  previousStatus: ticket.status,
+                  newStatus,
+                  previousVersion: ticket.version,
+                  newVersion: updated.rows[0].version,
+                  clientSequence: event.clientSequence
+                };
+              }
+            }
+          } else {
+            const comment = await client.query(
+              `INSERT INTO ticket_comments
+               (ticket_id, user_id, comment)
+               VALUES ($1,$2,$3)
+               RETURNING *`,
+              [
+                ticket.id,
+                user.id,
+                event.payload.comment
+              ]
+            );
+
+            eventResult = "ACCEPTED";
+            responseData = { comment: comment.rows[0] };
+
+            auditAction = "TICKET_COMMENT_ADDED_OFFLINE";
+            auditDetails = {
+              eventId: event.eventId,
+              ticketNumber: ticket.ticket_number,
+              clientSequence: event.clientSequence
+            };
+          }
+        }
+
+        const storedResponse = {
+          eventId: event.eventId,
+          status: eventResult,
+          duplicate: false,
+          ...responseData
+        };
+
+        await client.query(
+          `UPDATE offline_sync_events
+           SET result = $1,
+               response = $2,
+               processed_at = NOW()
+           WHERE user_id = $3 AND event_id = $4`,
+          [
+            eventResult,
+            JSON.stringify(storedResponse),
+            user.id,
+            event.eventId
+          ]
+        );
+
+        await client.query("COMMIT");
+
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+
+      // Keep audit logging consistent with the existing online route.
+      if (eventResult === "ACCEPTED" && auditAction) {
+        await writeAuditLog(
+          user.id,
+          auditAction,
+          "ticket",
+          event.ticketId,
+          auditDetails
+        );
+      }
+
+      if (updatedTicket) {
+        io.emit("ticket:updated", updatedTicket);
+      }
+
+      results.push({
+        eventId: event.eventId,
+        status: eventResult,
+        duplicate: false,
+        ...responseData
+      });
+    }
+
+    res.json({ results });
+  })
+);
+
 app.post("/api/tickets/:id/comments", auth, asyncHandler(async (req: AuthRequest, res) => {
   const user = req.user!;
 

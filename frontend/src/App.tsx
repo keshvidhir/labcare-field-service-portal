@@ -4,6 +4,7 @@ import {
   Search, ShieldCheck, Wrench, CalendarDays
 } from "lucide-react";
 import { api } from "./api";
+import EngineerOfflineJobs from "./EngineerOfflineJobs";
 
 type User = {
   id: number;
@@ -95,14 +96,25 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [email, setEmail] = useState("manager@labcare.test");
   const [password, setPassword] = useState("LabCare@123");
-  const [page, setPage] = useState("Dashboard");
+  const [page, setPage] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("page") === "analyzers"
+      ? "Installed base"
+      : "Dashboard";
+  });
 
   const [analyzers, setAnalyzers] = useState<Analyzer[]>([]);
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [selected, setSelected] = useState<any>(null);
 
-  const [query, setQuery] = useState("");
-  const [status, setStatus] = useState("");
+  const [query, setQuery] = useState(
+    () => new URLSearchParams(window.location.search).get("q") || ""
+  );
+
+  const [status, setStatus] = useState(() => {
+    const value = new URLSearchParams(window.location.search).get("status");
+    return value === "Online" || value === "Offline" ? value : "";
+  });
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -118,6 +130,51 @@ export default function App() {
   const [selectedEngineer, setSelectedEngineer] = useState("");
   const [scheduledStart, setScheduledStart] = useState("");
   const [scheduledEnd, setScheduledEnd] = useState("");
+
+  // Keep Installed Base filters in the URL so they can be shared.
+  useEffect(() => {
+    if (!user) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const isAnalyzerPage =
+      page === "Installed base" || page === "Analyzer details";
+
+    if (isAnalyzerPage) {
+      params.set("page", "analyzers");
+
+      if (query.trim()) {
+        params.set("q", query.trim());
+      } else {
+        params.delete("q");
+      }
+
+      if (status) {
+        params.set("status", status);
+      } else {
+        params.delete("status");
+      }
+    } else {
+      params.delete("page");
+      params.delete("q");
+      params.delete("status");
+    }
+
+    const search = params.toString();
+
+    const newUrl =
+      `${window.location.pathname}${search ? `?${search}` : ""}${window.location.hash}`;
+
+    const currentUrl =
+      `${window.location.pathname}${window.location.search}${window.location.hash}`;
+
+    if (newUrl !== currentUrl) {
+      window.history.replaceState(
+        window.history.state,
+        "",
+        newUrl
+      );
+    }
+  }, [user, page, query, status]);
 
   const [dashboard, setDashboard] = useState({
     analyzers: 0,
@@ -609,7 +666,10 @@ export default function App() {
                   />
                 </div>
 
-                <select value={status} onChange={e => setStatus(e.target.value)}>
+                <select
+                  value={status}
+                  onChange={e => setStatus(e.target.value)}
+                >
                   <option value="">All statuses</option>
                   <option>Online</option>
                   <option>Offline</option>
@@ -706,9 +766,7 @@ export default function App() {
                 </button>
               </div>
 
-              <section className="panel">
-                <TicketTable tickets={tickets} onStatus={changeStatus} role={user.role} />
-              </section>
+              <EngineerOfflineJobs userId={user.id} />
             </>
           )}
 
