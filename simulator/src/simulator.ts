@@ -1,14 +1,52 @@
+import { Pool } from "pg";
+
 const API_URL = process.env.API_URL || "http://localhost:4000/api";
 const INTERVAL = Number(process.env.SIMULATOR_INTERVAL_MS || 15000);
+
+const DATABASE_URL = process.env.DATABASE_URL;
+
+if (!DATABASE_URL) {
+  throw new Error("DATABASE_URL is required by the simulator.");
+}
+
+const pool = new Pool({
+  connectionString: DATABASE_URL
+});
 
 const deviceIds = Array.from(
   { length: 300 },
   (_, i) => `MLS-${String(i + 1).padStart(5, "0")}`
 );
 
-const sequences = new Map<string, number>(
-  deviceIds.map((id) => [id, 72751])
-);
+const sequences = new Map<string, number>();
+
+async function initializeSequences() {
+  console.log("Loading analyzer sequence numbers from PostgreSQL...");
+
+  const result = await pool.query<{
+    serial_number: string;
+    last_seq: string | number;
+  }>(
+    `SELECT serial_number, last_seq
+     FROM analyzers
+     WHERE serial_number = ANY($1::text[])`,
+    [deviceIds]
+  );
+
+  if (result.rows.length !== deviceIds.length) {
+    throw new Error(
+      `Expected ${deviceIds.length} analyzers in the database, found ${result.rows.length}.`
+    );
+  }
+
+  for (const row of result.rows) {
+    sequences.set(row.serial_number, Number(row.last_seq));
+  }
+
+  console.log(
+    `Loaded sequence numbers for ${sequences.size} analyzers.`
+  );
+}
 
 type TelemetryType = "heartbeat" | "status" | "error";
 
@@ -196,8 +234,12 @@ async function runNormalTelemetry() {
 
 async function run() {
   console.log(
-    `LabCare simulator started for ${deviceIds.length} devices.`
+    `LabCare simulator starting for ${deviceIds.length} devices.`
   );
+
+  await initializeSequences();
+
+  console.log("Database sequence initialization completed.");
 
   await runFaultScenarios();
 

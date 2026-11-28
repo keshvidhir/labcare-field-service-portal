@@ -50,8 +50,11 @@ services:
     restart: unless-stopped
     environment:
       API_URL: http://api:4000/api
+      DATABASE_URL: postgres://labcare:${POSTGRES_PASSWORD:-labcare_dev_password}@db:5432/labcare
       SIMULATOR_INTERVAL_MS: 15000
     depends_on:
+      db:
+        condition: service_healthy
       api:
         condition: service_started
 
