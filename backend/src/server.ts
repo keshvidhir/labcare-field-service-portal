@@ -206,12 +206,48 @@ app.get("/api/analyzers/:id", auth, asyncHandler(async (req: AuthRequest, res) =
   if (!result.rowCount) return res.status(404).json({ error: "Analyzer not found" });
   const history = await pool.query("SELECT id,summary,serviced_at FROM service_history WHERE analyzer_id=$1 ORDER BY serviced_at DESC LIMIT 50", [req.params.id]);
   const telemetry = await pool.query(
-    "SELECT seq FROM telemetry_messages WHERE device_id=$1 ORDER BY seq DESC LIMIT 1", [result.rows[0].serial_number]
+    `SELECT seq
+     FROM telemetry_messages
+     WHERE device_id = $1
+     ORDER BY seq DESC
+     LIMIT 1`,
+    [result.rows[0].serial_number]
   );
-  const gaps: number[] = [];
-  const lastSeq = Number(telemetry.rows[0]?.seq || 0);
-  if (lastSeq > Number(result.rows[0].last_seq) + 1) gaps.push(Number(result.rows[0].last_seq) + 1);
-  res.json({ ...result.rows[0], history: history.rows, latestSequence: lastSeq, sequenceGapDetected: gaps.length > 0 });
+
+  const gaps = await pool.query(
+    `WITH ordered AS (
+       SELECT
+         seq,
+         LAG(seq) OVER (ORDER BY seq) AS previous_seq
+       FROM telemetry_messages
+       WHERE device_id = $1
+     )
+     SELECT
+       previous_seq + 1 AS missing_from,
+       seq - 1 AS missing_to,
+       seq - previous_seq - 1 AS missing_count
+     FROM ordered
+     WHERE previous_seq IS NOT NULL
+       AND seq > previous_seq + 1
+     ORDER BY missing_from`,
+    [result.rows[0].serial_number]
+  );
+
+  const missingSequenceCount = gaps.rows.reduce(
+    (total, gap) => total + Number(gap.missing_count),
+    0
+  );
+
+  const latestSequence = Number(telemetry.rows[0]?.seq || 0);
+
+  res.json({
+    ...result.rows[0],
+    history: history.rows,
+    latestSequence,
+    sequenceGapDetected: (gaps.rowCount ?? 0) > 0,
+    sequenceGaps: gaps.rows,
+    missingSequenceCount
+  });
 }));
 
 app.get("/api/tickets", auth, asyncHandler(async (req: AuthRequest, res) => {
@@ -734,61 +770,14 @@ app.post("/api/telemetry", asyncHandler(async (req, res) => {
     const device = analyzer.rows[0];
     const lastSeq = Number(device.last_seq);
 
-    const duplicate = await client.query(
-      `SELECT id FROM telemetry_messages
-       WHERE device_id = $1 AND seq = $2`,
-      [d.device_id, d.seq]
-    );
-
-    if (duplicate.rowCount) {
-      await client.query("COMMIT");
-      return res.json({ accepted: true, duplicate: true });
-    }
-
-    if (d.seq <= lastSeq) {
-      await client.query(
-        `INSERT INTO dead_letters(payload,reason)
-         VALUES($1,$2)`,
-        [
-          JSON.stringify(req.body),
-          `Out-of-order telemetry: received sequence ${d.seq}, last accepted sequence is ${lastSeq}`
-        ]
-      );
-
-      await client.query("COMMIT");
-
-      return res.status(409).json({
-        accepted: false,
-        deadLetter: true,
-        error: "Out-of-order telemetry"
-      });
-    }
-
-    if (d.seq > lastSeq + 1) {
-      await client.query(
-        `INSERT INTO dead_letters(payload,reason)
-         VALUES($1,$2)`,
-        [
-          JSON.stringify(req.body),
-          `Sequence gap: expected ${lastSeq + 1}, received ${d.seq}`
-        ]
-      );
-
-      await client.query("COMMIT");
-
-      return res.status(409).json({
-        accepted: false,
-        deadLetter: true,
-        error: "Sequence gap detected",
-        expectedSeq: lastSeq + 1,
-        receivedSeq: d.seq
-      });
-    }
-
-    await client.query(
+    // Store each device sequence only once.
+    // The database unique constraint also protects against duplicate messages.
+    const inserted = await client.query(
       `INSERT INTO telemetry_messages
-       (device_id,seq,message_type,code,severity,device_time,payload)
-       VALUES($1,$2,$3,$4,$5,$6,$7)`,
+      (device_id,seq,message_type,code,severity,device_time,payload)
+      VALUES($1,$2,$3,$4,$5,$6,$7)
+      ON CONFLICT (device_id,seq) DO NOTHING
+      RETURNING id`,
       [
         d.device_id,
         d.seq,
@@ -800,21 +789,31 @@ app.post("/api/telemetry", asyncHandler(async (req, res) => {
       ]
     );
 
-    await client.query(
-      `UPDATE analyzers
-       SET last_heartbeat = CASE
-             WHEN $1 = 'heartbeat' THEN NOW()
-             ELSE last_heartbeat
-           END,
-           status = CASE
-             WHEN $1 = 'status' THEN COALESCE($2,status)
-             WHEN $1 = 'heartbeat' THEN 'Online'
-             ELSE status
-           END,
-           last_seq = $3
-       WHERE id = $4`,
-      [d.type, d.status || null, d.seq, device.id]
-    );
+    // If this sequence already exists, acknowledge it without processing it again.
+    if (!inserted.rowCount) {
+      await client.query("COMMIT");
+      return res.json({ accepted: true, duplicate: true });
+    }
+
+    // Store late or out-of-order messages, but do not let them overwrite
+    // the analyzer's current status or latest sequence.
+    if (d.seq > lastSeq) {
+      await client.query(
+        `UPDATE analyzers
+        SET last_heartbeat = CASE
+              WHEN $1 = 'heartbeat' THEN NOW()
+              ELSE last_heartbeat
+            END,
+            status = CASE
+              WHEN $1 = 'status' THEN COALESCE($2,status)
+              WHEN $1 = 'heartbeat' THEN 'Online'
+              ELSE status
+            END,
+            last_seq = $3
+        WHERE id = $4`,
+        [d.type, d.status || null, d.seq, device.id]
+      );
+    }
 
     let createdTicket = null;
 
