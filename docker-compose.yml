@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_DB: labcare
       POSTGRES_USER: labcare
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-labcare_dev_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
       - "5432:5432"
     volumes:
@@ -25,8 +25,8 @@ services:
     restart: unless-stopped
     environment:
       PORT: 4000
-      DATABASE_URL: postgres://labcare:${POSTGRES_PASSWORD:-labcare_dev_password}@db:5432/labcare
-      JWT_SECRET: ${JWT_SECRET:-replace-this-development-secret-before-sharing}
+      DATABASE_URL: postgres://labcare:${POSTGRES_PASSWORD}@db:5432/labcare
+      JWT_SECRET: ${JWT_SECRET}
       CORS_ORIGIN: http://localhost:5173
     ports:
       - "4000:4000"
